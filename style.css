@@ -297,6 +297,9 @@ details.jpj[open] summary svg{transform:rotate(180deg)}
 .dayrow .dl small{display:block;font-size:12px;color:var(--muted)}
 .jpi{background:none;border:0;padding:0;margin:0;font:inherit;color:inherit;text-align:left;cursor:pointer;text-decoration:underline dotted var(--line);text-underline-offset:3px}
 .jpi.corr,.corrl{color:var(--muted)}
+.tag.dm{color:#6B4FB8;background:#EFEAFB}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]) .tag.dm{color:#C9B8F5;background:#2E2650}}
+:root[data-theme=dark] .tag.dm{color:#C9B8F5;background:#2E2650}
 .dayrow .dl small .jpi,.dayrow .dl small .jpl{display:block;padding:3px 0}
 .dayrow .dl small .tag{font-size:11px;padding:1px 6px}
 .corrl{font-style:normal}.corrl::before{content:'⇄ '}

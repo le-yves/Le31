@@ -3,7 +3,7 @@
    à la veille du suivant. Opérations lues à la banque (Enable Banking), classées à la main le premier cycle (« À classer »),
    puis automatiquement quand c'est sûr. Données : Google Sheet via Google Apps Script (Code.gs 3.1). */
 'use strict';
-const APP_VERSION = '3.3.2';
+const APP_VERSION = '3.3.3';
 
 /* ================= Outils ================= */
 const MONTHS = ['janv.', 'févr.', 'mars', 'avr.', 'mai', 'juin', 'juil.', 'août', 'sept.', 'oct.', 'nov.', 'déc.'];
@@ -191,7 +191,7 @@ function received(data, moi) {
   rebuild(); setSync();
   ensurePerso();
   migrate31();
-  const tidy = corrTidy(); if (tidy.length) { stage(tidy); flush(); }
+  const dups = dupTidy(), tidy = dups.concat(corrTidy()); if (tidy.length) { stage(tidy.slice(dups.length)); flush(); }
   setTimeout(bankAuto, 0);
   if (first || tidy.length || before !== JSON.stringify(RAW) + ME) {
     // ne pas re-dessiner pendant qu'on tape dans un champ
@@ -334,7 +334,7 @@ function cycleCalc(acc, c) {
     return { b, nom: b.nom, budget: bud, spent, reste: r2(Math.max(0, bud - spent)), over: r2(Math.max(0, spent - bud)) };
   });
   const reserve = r2(isPast ? 0 : isFut ? buds.reduce((a, x) => a + x.budget, 0) : buds.reduce((a, x) => a + x.reste, 0));
-  const items = real.map(o => ({ d: o.date, v: num(o.montant) || 0, label: nameOf(o), kind: o.type || 'todo', id: o.id, cat: o.categorie, real: true })).concat(proj);
+  const items = real.map(o => ({ d: o.date, v: num(o.montant) || 0, label: nameOf(o), kind: o.type || 'todo', id: o.id, cat: o.categorie, real: true, dm: dateMod(o) })).concat(proj);
   const byDay = {}; items.forEach(it => (byDay[it.d] = byDay[it.d] || []).push(it));
   const days = []; let bal = depart;
   for (let d = c.debut; d <= c.fin; d = addD(d, 1)) { const l = byDay[d] || []; const mv = r2(l.reduce((a, x) => a + x.v, 0)); bal = r2(bal + mv); days.push({ d, items: l, mv, bal }); }
@@ -760,15 +760,66 @@ function corrTidy() {
   }));
   return ops;
 }
+/* V3.3.3 : opérations de la banque — date d'origine (dans la ref), libellés comparables, doublons */
+const isBankOp = o => String(o.ref || '').startsWith('bk|');
+const bankDate = o => isBankOp(o) ? String(o.ref).split('|')[1] : '';
+const dateMod = o => isBankOp(o) && /^\d{4}-\d{2}-\d{2}$/.test(bankDate(o)) && o.date !== bankDate(o);
+const libKey = l => String(l || '').slice(0, 120).toUpperCase().replace(/\s+/g, ' ').trim();
+// même opération si l'un des libellés est le début de l'autre (et qu'ils ne sont pas identiques : deux opérations
+// identiques le même jour, au même montant, sont deux vraies opérations)
+const sameLib = (a, b) => { const x = libKey(a), y = libKey(b); return !!x && !!y && x !== y && (x.startsWith(y) || y.startsWith(x)); };
+// Nettoyage des doublons déjà créés : on garde la ligne au libellé le plus long (ou celle qui est classée),
+// le solde du jour ne bouge pas (la correction de solde est ajustée d'autant).
+function dupTidy() {
+  if (!LOADED) return [];
+  const out = [];
+  [...new Set(DB.mouvements.filter(isBankOp).map(o => o.compte))].forEach(acc => {
+    const L = DB.mouvements.filter(o => o.compte === acc && isBankOp(o)), g = {};
+    L.forEach(o => { const k = bankDate(o) + '|' + r2(num(o.montant) || 0); (g[k] = g[k] || []).push(o); });
+    const gone = [], ops = [];
+    Object.values(g).forEach(l => {
+      if (l.length < 2) return;
+      l.sort((a, b) => libKey(b.libelle).length - libKey(a.libelle).length || (b.type ? 1 : 0) - (a.type ? 1 : 0));
+      const dead = new Set();
+      l.forEach((k, i) => { if (dead.has(k.id)) return; for (let j = i + 1; j < l.length; j++) { const d = l[j]; if (dead.has(d.id) || !sameLib(k.libelle, d.libelle)) continue;
+        dead.add(d.id); gone.push(d);
+        // garder le classement de la ligne supprimée si la ligne gardée n'en a pas
+        if (!k.type && d.type) { const keep = { id: k.id }; ['nom', 'categorie', 'type', 'lien', 'livret'].forEach(c => { keep[c] = d[c] || ''; }); ops.push(upd('Mouvements', keep)); }
+        DB.prevues.filter(p => p.lien === d.id).forEach(p => ops.push(upd('Prevues', { id: p.id, lien: k.id })));
+        ops.push(del('Mouvements', d.id)); break; } });
+    });
+    if (!ops.length) return;
+    const b0 = balanceAt(acc, TODAY_ISO);
+    stage(ops); out.push(...ops);
+    const b1 = balanceAt(acc, TODAY_ISO);
+    if (b0 !== null && b1 !== null && Math.abs(b0 - b1) >= 0.005) corrAbsorb(acc, TODAY_ISO, r2(b0 - b1));
+  });
+  return out;
+}
 function ingest(acc, tx, solde, st) {
   const S = st || v3(acc), res = { n: 0, auto: 0, todo: 0, recal: 0 };
   if (!S || !S.debut) return res;
   const refs = new Set(DB.mouvements.filter(o => o.compte === acc && o.ref).map(o => o.ref));
   const manual = DB.mouvements.filter(o => o.compte === acc && !o.ref && o.type !== 'ajust');
   const seen = {};
-  tx.filter(t => t.date >= S.debut).sort((x, y) => x.date.localeCompare(y.date)).forEach(t => {
+  // V3.3.3 : la banque renvoie parfois la même opération avec un libellé raccourci (« VIR INST DUPONT »
+  // au lieu de « VIR INST DUPONT Virement de … ») : même date, même montant et l'un des libellés commence
+  // l'autre = la même opération (avant, elle était recréée en double).
+  const list = tx.filter(t => t.date >= S.debut).sort((x, y) => x.date.localeCompare(y.date)).map(t => {
     let ref = 'bk|' + t.date + '|' + r2(t.montant) + '|' + motifOf(t.libelle); seen[ref] = (seen[ref] || 0) + 1; if (seen[ref] > 1) ref += '#' + seen[ref];
+    return { t, ref };
+  });
+  const bankOps = DB.mouvements.filter(o => o.compte === acc && isBankOp(o)), used = new Set();
+  list.forEach(x => { if (refs.has(x.ref)) { const o = bankOps.find(b => b.ref === x.ref); if (o) used.add(o.id); } });
+  list.forEach(({ t, ref }) => {
     if (refs.has(ref)) return;
+    const same = bankOps.find(b => !used.has(b.id) && bankDate(b) === t.date && Math.abs((num(b.montant) || 0) - t.montant) < 0.005 && sameLib(b.libelle, t.libelle));
+    if (same) {
+      used.add(same.id);
+      const L = String(t.libelle || '').slice(0, 120);
+      if (libKey(L).length > libKey(same.libelle).length) stage([upd('Mouvements', { id: same.id, libelle: L })]);
+      return;
+    }
     // saisie à la main déjà là (même montant à ± 4 jours) : c'est la même opération
     const mo = manual.find(x => Math.abs((num(x.montant) || 0) - t.montant) < 0.01 && Math.abs(dDiff(x.date, t.date)) <= 4);
     if (mo) { manual.splice(manual.indexOf(mo), 1); stage([upd('Mouvements', { id: mo.id, ref, date: t.date })]); return; }
@@ -1205,7 +1256,7 @@ function vJpj(acc, c, R) {
     if (!dd.items.length && !UI.jpjAll) return;
     const fut = dd.d > TODAY_ISO, l = dd.items, one = l.length === 1 ? l[0] : null, allPrev = l.length && l.every(x => !x.real);
     // V3.3.2 : chaque opération réelle se touche pour l'ouvrir (classer, corriger) ; les corrections de solde sont à part, en gris
-    const nm = x => x.kind === 'ajust' ? '<span class="corrl">Correction banque</span>' : esc(x.label);
+    const nm = x => x.kind === 'ajust' ? '<span class="corrl">Correction banque</span>' : esc(x.label) + (x.dm ? ' <span class="tag dm">date modifiée</span>' : '');
     const tap = (x, h) => x.real && x.id ? `<button type="button" class="jpi${x.kind === 'ajust' ? ' corr' : ''}" data-oid="${esc(x.id)}">${h}</button>` : `<span class="jpl">${h}</span>`;
     const lab = !l.length ? '<span class="mini">—</span>' : one ? tap(one, `${nm(one)}${one.real ? (one.kind === 'todo' ? ' <span class="tag w">à classer</span>' : '') : ` <span class="tag g">${one.late ? 'pas encore vu' : 'prévu'}</span>`}`)
       : `${l.length} mouvements${allPrev ? ' <span class="tag g">prévu</span>' : ''}<small>${l.map(x => tap(x, `${nm(x)} ${eurM(x.v).replace('− ', '−')}${x.kind === 'todo' ? ' <span class="tag w">à classer</span>' : ''}`)).join('')}</small>`;
@@ -1328,7 +1379,7 @@ function vTx() {
     const tot = r2(l.filter(o => o.type === 'ponct').reduce((a, o) => a + (num(o.montant) || 0), 0));
     const groups = {}; l.forEach(o => (groups[o.date] = groups[o.date] || []).push(o));
     body = `<div class="sumline"><span>Ponctuel du cycle</span><b class="mono">${sgn(tot)}</b></div>
-      ${l.length ? `<div class="list">${Object.keys(groups).map(d => `<div class="grp">${wd(d).toUpperCase()} ${dLong(d).toUpperCase()}</div>` + groups[d].map(o => `<button class="item" data-oid="${esc(o.id)}" style="grid-template-columns:1fr auto"><span class="lbl"><b>${esc(nameOf(o))}${!o.type ? '<span class="tag w">à classer</span>' : ''}${o.auto === '1' ? '<span class="tag g">AUTO</span>' : ''}</b><small>${esc(o.type === 'ajust' ? 'Correction' : o.categorie || '—')}${o.ref ? ' · banque' : ' · saisie'}</small></span><span class="amt ${num(o.montant) > 0 ? 'pos' : ''}">${sgn(num(o.montant))}</span></button>`).join('')).join('')}</div>` : '<div class="empty card0">Aucun ponctuel dans ce cycle.</div>'}`;
+      ${l.length ? `<div class="list">${Object.keys(groups).map(d => `<div class="grp">${wd(d).toUpperCase()} ${dLong(d).toUpperCase()}</div>` + groups[d].map(o => `<button class="item" data-oid="${esc(o.id)}" style="grid-template-columns:1fr auto"><span class="lbl"><b>${esc(nameOf(o))}${!o.type ? '<span class="tag w">à classer</span>' : ''}${o.auto === '1' ? '<span class="tag g">AUTO</span>' : ''}${dateMod(o) ? '<span class="tag dm">date modifiée</span>' : ''}</b><small>${esc(o.type === 'ajust' ? 'Correction' : o.categorie || '—')}${o.ref ? ' · banque' : ' · saisie'}</small></span><span class="amt ${num(o.montant) > 0 ? 'pos' : ''}">${sgn(num(o.montant))}</span></button>`).join('')).join('')}</div>` : '<div class="empty card0">Aucun ponctuel dans ce cycle.</div>'}`;
   }
   return `<section class="view">${head(`<button class="btn small pill2" data-newop="1">＋ Saisir</button>`)}
     ${cycNav(acc, c)}
@@ -1342,7 +1393,7 @@ function vFixes(acc, c, R, head) {
     const occ = occDates(r, c.debut, c.fin), seen = R.real.filter(o => o.type === 'fixe' && o.lien === r.id), sgnV = r.sens === '+' ? 1 : -1;
     const sv = seen.reduce((a, o) => a + (num(o.montant) || 0), 0), rest = occ.slice(seen.length);
     tot += sv + rest.length * sgnV * (num(r.montant) || 0); seenN += seen.length; waitN += rest.length;
-    const st = !bool(r.actif) ? '<span class="mini">arrêtée</span>' : seen.length ? `<span class="ok">✓ vu le ${seen.map(o => fmtJ(o.date)).join(', ')}</span>` : rest.length ? `<span class="mini">${rest[0] <= TODAY_ISO ? 'pas encore vu (prévu le ' + fmtJ(rest[0]) + ')' : 'à venir'}</span>` : '<span class="mini">pas dans ce cycle</span>';
+    const st = !bool(r.actif) ? '<span class="mini">arrêtée</span>' : seen.length ? `<span class="ok">✓ vu le ${seen.map(o => fmtJ(o.date) + (dateMod(o) ? ' (date modifiée)' : '')).join(', ')}</span>` : rest.length ? `<span class="mini">${rest[0] <= TODAY_ISO ? 'pas encore vu (prévu le ' + fmtJ(rest[0]) + ')' : 'à venir'}</span>` : '<span class="mini">pas dans ce cycle</span>';
     return `<button class="item ${!bool(r.actif) ? 'off' : ''}" data-rid="${esc(r.id)}"><span class="day">${pad(num(r.jour) || 1)}</span><span class="lbl"><b>${esc(r.libelle)}</b><small>${st}${r.categorie ? ' · ' + esc(r.categorie) : ''}${r.livret && livOf(r.livret) ? ' · → ' + livName(livOf(r.livret)) : ''}${r.fin ? ' · jusqu\'au ' + fmtJA(r.fin) : ''}</small></span><span class="amt ${r.sens === '+' ? 'pos' : ''}">${r.sens === '+' ? '+' : '−'} ${eurM(num(r.montant) || 0)}</span></button>`;
   };
   const ins = recs.filter(r => r.sens === '+'), outs = recs.filter(r => r.sens !== '+');
@@ -1714,11 +1765,12 @@ function opSheet(o) {
   const k = o.type === 'ajust' ? 'ajust' : (o.type || '');
   openSheet(`<form class="form" id="opForm" data-id="${esc(o.id)}" novalidate>
     <div class="rowhead"><h2>${esc(nameOf(o))}</h2><span class="mono">${sgn(v)}</span></div>
-    ${o.ref ? `<div class="raw">${esc(o.libelle)} · ${fmtJA(o.date)} · banque</div>` : ''}
+    ${o.ref ? `<div class="raw">${esc(o.libelle)} · ${fmtJA(bankDate(o) || o.date)} · banque${dateMod(o) ? ' <span class="tag dm">date modifiée</span>' : ''}</div>` : ''}
     ${o.type === 'ajust' ? `<div class="note">Écart avec le solde de la banque, mis à jour à chaque lecture de la banque (dernière : ${fmtJA(o.date)}). Il vient le plus souvent d'une opération que la banque a déjà retirée du solde mais pas encore affichée dans la liste : il disparaît tout seul quand elle arrive.</div>` : `
     <div class="seg seg${kinds.length}" id="opKinds">${kinds.map(([x, l]) => `<button type="button" data-okind="${x}" aria-pressed="${k === x}">${l}</button>`).join('')}</div>
     ${man ? `<div class="two"><div class="field"><label for="oD">Date</label><input type="date" id="oD" value="${esc(o.date)}"></div><div class="field"><label for="oA">Montant (€)</label><input id="oA" inputmode="decimal" value="${fr(Math.abs(v))}"></div></div>
-      <div class="field"><label for="oL">Libellé</label><input id="oL" value="${esc(o.libelle)}"></div>` : `<div class="field"><label for="oN">Nom</label><input id="oN" value="${esc(nameOf(o))}"></div>`}
+      <div class="field"><label for="oL">Libellé</label><input id="oL" value="${esc(o.libelle)}"></div>` : `<div class="field"><label for="oN">Nom</label><input id="oN" value="${esc(nameOf(o))}"></div>
+      ${isBankOp(o) ? `<div class="field"><label for="oBD">Date prise en compte</label><input type="date" id="oBD" value="${esc(o.date)}"><span class="mini">Date à la banque : ${fmtJA(bankDate(o))}${dateMod(o) ? ' · <button type="button" class="linkbtn" data-bdreset="' + esc(bankDate(o)) + '">remettre cette date</button>' : ''}</span></div>` : ''}`}
     <div class="field" data-for="fixe" ${k === 'fixe' ? '' : 'hidden'}><label for="oR">Charge fixe</label><select id="oR">${recs.map(r => `<option value="${esc(r.id)}" ${r.id === o.lien ? 'selected' : ''}>${esc(r.libelle)} · le ${esc(r.jour)}</option>`).join('')}<option value="" ${!recOf(o.lien) ? 'selected' : ''}>Nouvelle charge fixe (avec ce nom)</option></select></div>
     <div class="field" data-for="cat" ${k === 'ponct' || k === 'fixe' ? '' : 'hidden'}><label for="oC">Catégorie</label>${catSelect(acc, o.categorie, 'oC')}</div>
     ${livretsOf(acc).length ? `<div class="field" data-for="liv" ${k === 'epargne' ? '' : 'hidden'}><label for="oLiv">${v < 0 ? 'Versement vers' : 'Retrait depuis'}</label><select id="oLiv">${livretsOf(acc).map(L => `<option value="${esc(L.id)}" ${L.id === o.livret ? 'selected' : ''}>${livName(L)}</option>`).join('')}</select></div>` : ''}`}
@@ -1800,6 +1852,7 @@ document.addEventListener('click', ev => {
   if (ds.tcat) { UI.td.cat = UI.td.cat === ds.tcat && ds.tcat !== '__new' ? '' : ds.tcat; document.querySelectorAll('[data-tcat]').forEach(b => b.setAttribute('aria-pressed', b.dataset.tcat === UI.td.cat)); const n = $('tdCatNew'); if (n) { n.hidden = UI.td.cat !== '__new'; if (!n.hidden) n.focus(); } return; }
   if (ds.seuil) { const o = DB.mouvements.find(x => x.id === ds.seuil); if (o) seuilSheet(o); return; }
   if (ds.oid) { const o = DB.mouvements.find(x => x.id === ds.oid); if (o) opSheet(o); return; }
+  if (ds.bdreset) { const i = $('oBD'); if (i) i.value = ds.bdreset; return; }
   if (ds.okind !== undefined) { document.querySelectorAll('[data-okind]').forEach(b => b.setAttribute('aria-pressed', b === t)); const f = document.querySelector('[data-for="fixe"]'), c = document.querySelector('[data-for="cat"]'); if (f) f.hidden = ds.okind !== 'fixe'; if (c) c.hidden = !(ds.okind === 'ponct' || ds.okind === 'fixe'); const lv = document.querySelector('[data-for="liv"]'); if (lv) lv.hidden = ds.okind !== 'epargne'; return; }
   if (ds.txtab) { UI.txTab = ds.txtab; render(); return; }
   if (ds.txseg) { UI.txSeg = ds.txseg; render(); return; }
@@ -1910,6 +1963,10 @@ document.addEventListener('submit', ev => {
       const a = num($('oA').value), dt = $('oD').value; if (!(a > 0) || !/^\d{4}-\d{2}-\d{2}$/.test(dt)) { toast('Indique la date et le montant'); return; }
       const neg = (num(o.montant) || 0) < 0; o.montant = r2(neg ? -a : a); o.date = dt; o.libelle = $('oL').value.trim() || o.libelle;
       ops.push(upd('Mouvements', { id: o.id, montant: o.montant, date: dt, libelle: o.libelle }));
+    }
+    if (o.ref && $('oBD')) { // V3.3.3 : date prise en compte modifiable (la date de la banque reste dans la ref)
+      const bd = $('oBD').value; if (!/^\d{4}-\d{2}-\d{2}$/.test(bd)) { toast('Indique une date'); return; }
+      if (bd !== o.date) { o.date = bd; ops.push(upd('Mouvements', { id: o.id, date: bd })); }
     }
     if (!type) ops.push(upd('Mouvements', { id: o.id, type: '', lien: '', categorie: '', auto: '', nom: '' }));
     else {
